@@ -1,8 +1,8 @@
 """AWS SES email sending. Currently used only by the daily business summary
 job (see daily_summary_email.py). Reuses the same
-boto3-client-per-call-with-explicit-credentials pattern as
-services/bedrock_service.py, rather than a shared client, since callers here
-span both normal Flask requests and APScheduler's own background thread.
+boto3-client-per-call pattern as services/bedrock_service.py, rather than a
+shared client, since callers here span both normal Flask requests and
+APScheduler's own background thread.
 """
 
 import logging
@@ -19,11 +19,14 @@ SENDER_DISPLAY_NAME = "Pulse"
 
 
 def _get_client(app):
+    # Credentials come from boto3's default credential chain (the EC2
+    # instance role on Elastic Beanstalk), not from
+    # Config.AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY - see
+    # bedrock_service.py's _get_client for the full explanation of why
+    # passing those in here breaks this on EB. Do not add them back.
     return boto3.client(
         "ses",
         region_name=app.config["AWS_REGION"],
-        aws_access_key_id=app.config["AWS_ACCESS_KEY_ID"],
-        aws_secret_access_key=app.config["AWS_SECRET_ACCESS_KEY"],
     )
 
 

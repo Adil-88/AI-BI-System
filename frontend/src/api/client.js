@@ -20,19 +20,24 @@ const AUTH_STORAGE_KEY = 'ai-bi-auth'
 // handleUnauthorized below, immediately before it force-navigates there.
 export const SESSION_MESSAGE_KEY = 'ai-bi-session-message'
 
-// Reads the token straight from localStorage on every single call, instead
-// of relying on a shared default header that's set at some earlier point
-// in time (e.g. once, in a useEffect). That approach is inherently timing-
-// dependent - a call fired before the header happens to be (re)attached
-// goes out unauthenticated, which is exactly the class of intermittent
-// "Missing or invalid Authorization header" bug this project has already
-// hit more than once. Reading storage fresh per call removes the timing
-// dependency entirely: whatever's actually stored at send time is what
-// goes out, regardless of render/effect order. Exported for the same
-// reason as API_BASE_URL above - the streaming fetch() call needs it too.
+// Reads the token straight from sessionStorage on every single call,
+// instead of relying on a shared default header that's set at some earlier
+// point in time (e.g. once, in a useEffect). That approach is inherently
+// timing-dependent - a call fired before the header happens to be
+// (re)attached goes out unauthenticated, which is exactly the class of
+// intermittent "Missing or invalid Authorization header" bug this project
+// has already hit more than once. Reading storage fresh per call removes
+// the timing dependency entirely: whatever's actually stored at send time
+// is what goes out, regardless of render/effect order. Exported for the
+// same reason as API_BASE_URL above - the streaming fetch() call needs it
+// too.
+//
+// sessionStorage (not localStorage): the token should not survive the tab
+// closing - see AuthContext.jsx's matching read/write for the full
+// rationale, since both must agree on which storage holds the real value.
 export function getAuthToken() {
   try {
-    const raw = localStorage.getItem(AUTH_STORAGE_KEY)
+    const raw = sessionStorage.getItem(AUTH_STORAGE_KEY)
     return raw ? (JSON.parse(raw)?.token ?? null) : null
   } catch {
     return null
@@ -46,7 +51,7 @@ export function getAuthToken() {
 // rather than each duplicating the "clear storage, flag why, force back to
 // /login" sequence.
 export function handleUnauthorized() {
-  localStorage.removeItem(AUTH_STORAGE_KEY)
+  sessionStorage.removeItem(AUTH_STORAGE_KEY)
   delete api.defaults.headers.common.Authorization
   sessionStorage.setItem(SESSION_MESSAGE_KEY, 'Your session has expired. Please sign in again.')
   window.location.href = '/login'
@@ -70,7 +75,7 @@ api.interceptors.request.use((config) => {
 // "this session is no longer valid," regardless of which page or request
 // triggered it. Without this, a 401 arriving mid-session just surfaced as
 // that one page's local "Failed to load X" banner: the user stayed
-// nominally logged in (token still in localStorage) while every
+// nominally logged in (token still in sessionStorage) while every
 // subsequent call kept failing the same way, with no path back to the
 // login screen short of noticing and clicking Logout themselves. This
 // catches it at the source, once, for every request.

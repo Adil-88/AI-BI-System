@@ -4,9 +4,16 @@ import api, { login as loginRequest } from '../api/client'
 const AuthContext = createContext(null)
 const STORAGE_KEY = 'ai-bi-auth'
 
+// sessionStorage, not localStorage: the token (and the user info alongside
+// it) should not survive the tab/window closing - a fresh sign-in is
+// required each new session instead of staying logged in indefinitely.
+// api/client.js's own getAuthToken/handleUnauthorized read and clear this
+// same key from the same storage - both must agree, since client.js can't
+// import this module's constant directly without a circular import (see
+// its own AUTH_STORAGE_KEY comment).
 function readStoredAuth() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY)
+    const raw = sessionStorage.getItem(STORAGE_KEY)
     const parsed = raw ? JSON.parse(raw) : null
     // Set the header synchronously here, during the lazy useState
     // initializer, rather than in a useEffect below. React fires effects
@@ -39,13 +46,13 @@ export function AuthProvider({ children }) {
 
   const login = useCallback(async (email, password) => {
     const { data } = await loginRequest(email, password)
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(data))
     setAuth(data)
     return data
   }, [])
 
   const logout = useCallback(() => {
-    localStorage.removeItem(STORAGE_KEY)
+    sessionStorage.removeItem(STORAGE_KEY)
     setAuth(null)
   }, [])
 
@@ -53,7 +60,7 @@ export function AuthProvider({ children }) {
     setAuth((prev) => {
       if (!prev) return prev
       const next = { ...prev, user: { ...prev.user, ...userData } }
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next))
       return next
     })
   }, [])

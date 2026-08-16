@@ -41,11 +41,18 @@ class BedrockError(Exception):
 
 
 def _get_client():
+    # Credentials come from boto3's default credential chain (the EC2
+    # instance role on Elastic Beanstalk, or the local AWS CLI
+    # profile/environment when developing locally) - not from
+    # Config.AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY. Those are left unset
+    # on purpose on EB, and passing them in here used to resolve to empty
+    # strings, which forces boto3 to try authenticating with an empty key
+    # pair instead of falling back to the instance role - the cause of a
+    # real "UnrecognizedClientException: The security token included in
+    # the request is invalid." failure. Do not add them back here.
     return boto3.client(
         "bedrock-runtime",
         region_name=current_app.config["AWS_REGION"],
-        aws_access_key_id=current_app.config["AWS_ACCESS_KEY_ID"],
-        aws_secret_access_key=current_app.config["AWS_SECRET_ACCESS_KEY"],
     )
 
 
