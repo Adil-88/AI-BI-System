@@ -1,15 +1,27 @@
 # Node / frontend
+node_modules/
 frontend/node_modules/
+backend/node_modules/
 frontend/dist/
 
 # Python / backend
 backend/venv/
+backend/.venv/
+__pycache__/
 backend/__pycache__/
 backend/**/__pycache__/
-backend/.env
 *.pyc
 
 # Env files
 .env
+frontend/.env
+backend/.env
 *.log
 .DS_Store
+
+# Claude Code
+.claude/
+
+# .NET build output (if applicable)
+bin/
+obj/

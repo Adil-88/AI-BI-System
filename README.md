@@ -1,12 +1,13 @@
-# AI-Enhanced Business Intelligence System
+# Pulse
 
-Final Year Project for an office supply SME: a BI system with an agentic AI
-chatbot (OpenAI API) and n8n automation on top of business data.
+An AI-enhanced business intelligence system, built as a Final Year Project
+for an office supply SME: a BI system with an agentic AI chatbot (OpenAI
+API) and n8n automation on top of business data.
 
 ## Stack
 
-- **Frontend**: React (Vite) — `frontend/`
-- **Backend**: Flask (Python) — `backend/`
+- **Frontend**: React (Vite) - `frontend/`
+- **Backend**: Flask (Python) - `backend/`
 - **Database**: MySQL
 - **AI**: OpenAI API (agentic chatbot)
 - **Automation**: n8n
@@ -38,8 +39,26 @@ Runs on http://localhost:5173.
 
 ### Database
 
-Create the MySQL database referenced in `backend/.env` (`DB_NAME`, default
-`bi_system`) before starting the backend.
+1. Create the database and a user (or point `DB_USER`/`DB_PASSWORD` in
+   `backend/.env` at your existing MySQL account):
+
+   ```sql
+   CREATE DATABASE bi_system;
+   ```
+
+2. Fill in `DB_USER` / `DB_PASSWORD` in `backend/.env` to match your local
+   MySQL setup (the default `root` with no password will not work on most
+   installs).
+
+3. Create the tables from the SQLAlchemy models:
+
+   ```
+   cd backend
+   venv\Scripts\python.exe scripts\init_db.py
+   ```
+
+   This only creates tables (via `db.create_all()`) - it does not insert any
+   data, and it's safe to re-run (existing tables are left as-is).
 
 ## Project structure
 
@@ -49,9 +68,11 @@ AI-BI-System/
 └── backend/
     ├── app/
     │   ├── routes/     Flask blueprints (API endpoints)
-    │   ├── models/     SQLAlchemy models
+    │   ├── models/     SQLAlchemy models (users, products, sales, ...)
     │   ├── services/   OpenAI / business logic services
     │   └── utils/
+    ├── scripts/
+    │   └── init_db.py  Creates all tables in the configured MySQL database
     ├── tests/
     ├── config.py
     ├── run.py
