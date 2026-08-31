@@ -40,34 +40,14 @@ from app.services.ses_service import send_email
 
 logger = logging.getLogger(__name__)
 
-# Same assumed single business-operating timezone as sales.py's
-# INVOICE_DISPLAY_TIMEZONE / chatbot_tools.py's ACTIVITY_LOG_DISPLAY_TIMEZONE
-# - there is no per-request timezone signal anywhere in this app, and this
-# is what "today" / "yesterday" / "this month" mean to a Kuala-Lumpur-based
-# owner reading the email, not the server process's own OS timezone.
+
 BUSINESS_TIMEZONE = ZoneInfo("Asia/Kuala_Lumpur")
 
-# Colors below are pulled directly from frontend/src/index.css's @theme
-# block (the app's actual Tailwind color tokens), not approximated. Two
-# colors are used, matching how the real app itself uses two different
-# scales for two different roles rather than one color for everything:
-#   - HEADER_BG_COLOR/HEADER_SUBTITLE_COLOR: --color-brand-950/--color-brand-300,
-#     the exact background + subtitle-text colors Sidebar.jsx and Login.jsx
-#     already use for their own dark chrome surfaces - reused here for the
-#     email's header band, the closest equivalent surface.
-#   - ACCENT_COLOR/ACCENT_LIGHT_BG: --color-accent-600/--color-accent-50,
-#     the exact color bg-accent-600 buttons use everywhere in the app
-#     (Sales, Products, Customers, Expenses, PurchaseOrders, Login - every
-#     primary action button) - reused here for the profit hero figure, the
-#     alert callouts, and this email's own CTA button, since those are this
-#     email's equivalent of an "action/highlight" element.
-# Confirmed by grep - frontend/src never applies brand-600 (the shade the
-# previous version of this email guessed) as an actual background/button
-# anywhere; these are the shades genuinely in use.
-HEADER_BG_COLOR = "#0c1626"  # brand-950
-HEADER_SUBTITLE_COLOR = "#83a9da"  # brand-300
-ACCENT_COLOR = "#bc6d0d"  # accent-600
-ACCENT_LIGHT_BG = "#fef6e7"  # accent-50 - a tint of ACCENT_COLOR, not a second color
+
+HEADER_BG_COLOR = "#0c1626"  
+HEADER_SUBTITLE_COLOR = "#83a9da" 
+ACCENT_COLOR = "#bc6d0d"  
+ACCENT_LIGHT_BG = "#fef6e7"  
 
 
 def _local_today():

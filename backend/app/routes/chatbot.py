@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from datetime import datetime, timezone
 
@@ -17,6 +18,8 @@ from app.services.chatbot_tools import (
     tool_config_for_role,
 )
 from app.utils.auth import roles_required, token_required
+
+logger = logging.getLogger(__name__)
 
 chatbot_bp = Blueprint("chatbot", __name__)
 
@@ -402,6 +405,57 @@ def _extract_quick_replies(text):
     return cleaned, options or None
 
 
+# Optional fields that follow the same "asked and declined" shape across
+# every propose_create_* tool in chatbot_tools.py - a plain, genuinely
+# optional value the tool refuses to silently skip, gated behind a
+# <field>_not_specified flag the model sets once the user has explicitly
+# declined it (see e.g. contact_person_not_specified/address_not_specified
+# on propose_create_supplier, description_not_specified on
+# propose_create_category/product/service, supplier_not_specified on
+# propose_create_product, notes_not_specified on
+# propose_create_purchase_order). Deliberately excludes reorder_level
+# (the model tends to offer several numeric thresholds, not a plain
+# skip/provide choice) and password on propose_create_user (a
+# generate-for-me/set-my-own choice, not a skip/provide one) - those stay
+# on the model-generated QUICK_REPLIES marker below, same as every other
+# question shape this deterministic list doesn't cover.
+_SKIPPABLE_OPTIONAL_FIELDS = frozenset({"contact_person", "address", "description", "supplier", "notes"})
+
+# Matches what the model has actually been observed to use for this
+# question shape closely enough to feel familiar, standardized to one
+# pair across every field covered above rather than the model's own
+# field-by-field wording (which varies turn to turn - "Skip it" and
+# "Leave blank" have both been seen for the exact same address question) -
+# a predictable, identical pair for the same kind of question is a
+# reasonable property for a deterministic UI element to have, and this is
+# closer to the model's own most common phrasing than not.
+_SKIP_OR_PROVIDE_QUICK_REPLIES = ["Skip it", "I'll provide one"]
+
+
+def _deterministic_optional_field_quick_replies(missing_fields):
+    """If `missing_fields` (a propose_* tool's own "incomplete" result -
+    see chatbot_tools.py) says the very next thing to ask about is one of
+    _SKIPPABLE_OPTIONAL_FIELDS, return the matching quick-reply pair
+    deterministically - not dependent on the model remembering to write
+    its own QUICK_REPLIES marker line for this specific, well-known
+    question shape, the same reliability argument that already applies to
+    the Confirm/Cancel buttons below. Only ever looks at missing_fields[0]
+    - the system prompt instructs the model to ask about fields one at a
+    time in that order, so that's the field the model's own next question
+    is actually about. missing_fields entries are sometimes decorated
+    with a parenthetical hint (e.g. "notes (any notes for this order, or
+    say none)") rather than the bare field name, hence the split on the
+    first space rather than an exact match. Returns None if there's
+    nothing to ask about or the next field isn't one of these.
+    """
+    if not missing_fields:
+        return None
+    field_name = missing_fields[0].split(" ", 1)[0]
+    if field_name in _SKIPPABLE_OPTIONAL_FIELDS:
+        return list(_SKIP_OR_PROVIDE_QUICK_REPLIES)
+    return None
+
+
 def _format_sse(payload):
     return f"data: {json.dumps(payload)}\n\n"
 
@@ -412,13 +466,25 @@ def _line_buffered_deltas(stream):
     never reaches the browser raw. Ends with
     `return (output_message, stop_reason, open_line)`.
 
-    A completed line (terminated by '\\n') is always safe to flush the
-    instant it completes - the marker is instructed to be the very last
-    thing in a reply with nothing after it, so in practice the model never
-    puts a newline after it; a line that *did* get newline-terminated is
-    therefore never the marker. The only text that ever needs to be held
-    back is the current, still-open (not yet newline-terminated) line -
-    and even that only for as long as it remains a possible prefix of
+    A completed line (terminated by '\\n') is safe to flush the instant it
+    completes ONLY if it has already diverged from "QUICK_REPLIES:" -
+    checked below before any newline-triggered flush, not after, so a
+    line that happens to complete (the model added a trailing newline
+    after the marker, against the instructed format but not something to
+    assume never happens) while still matching the prefix is held back
+    exactly like an unclosed line would be, instead of being flushed raw.
+    Once a line's first len("QUICK_REPLIES:") characters are confirmed to
+    match, this holds everything from that point on (including any text
+    after a following newline) rather than re-diverging later - correct
+    for the instructed case (the marker is the very last thing in the
+    reply, so there's nothing to hold past the end of the stream) and a
+    deliberately accepted, low-risk tradeoff for the doubly-unusual case
+    of the model both breaking the trailing-newline rule and continuing
+    to write afterward (that trailing content simply streams as part of
+    the final chunk instead of live, the same as it would already have
+    for an ordinary open line in that situation). The only text that
+    otherwise ever needs to be held back is the current, still-open line -
+    and only for as long as it remains a possible prefix of
     "QUICK_REPLIES:"; the moment it diverges (true for virtually every
     ordinary sentence within its first character or two), everything
     accumulated for that line flushes immediately and the rest of the line
@@ -457,21 +523,268 @@ def _line_buffered_deltas(stream):
 
             open_line += piece
 
-            if piece.endswith("\n"):
-                yield open_line
-                open_line = ""
-                continue
-
             stripped = open_line.lstrip(" \t")
             prefix_len = min(len(stripped), len(_QUICK_REPLY_MARKER_PREFIX))
             if stripped[:prefix_len].upper() != _QUICK_REPLY_MARKER_PREFIX[:prefix_len]:
                 # Diverged from "QUICK_REPLIES:" - confirmed ordinary text.
                 # Flush what's built up for this line so far, then stream
-                # the rest of it live with no more holding.
+                # the rest of it live with no more holding - unless this
+                # same piece also completed the line (a short line that
+                # diverged and ended in one piece, e.g. "OK\n"), in which
+                # case there's no "rest of it" to stream live and the next
+                # piece starts a fresh line that needs checking from
+                # scratch, same as any other line boundary.
                 yield open_line
                 open_line = ""
-                open_line_confirmed_safe = True
-            # else: still an unresolved possible prefix match - keep holding.
+                open_line_confirmed_safe = not piece.endswith("\n")
+                continue
+            # else: still a possible (or, once len("QUICK_REPLIES:")
+            # characters are in, a confirmed) prefix match - keep holding,
+            # newline-terminated or not.
+
+# --- Fabricated write-outcome safety net ------------------------------------
+#
+# The system prompt (see "Never tell the user a write action succeeded"
+# above) tells the model to only ever describe a write as done, or a
+# proposal as ready to confirm, when it actually called the matching tool
+# in this exact turn. In practice the model sometimes ignores that after a
+# few real successes earlier in the same conversation and free-writes the
+# expected next line instead of calling the tool - a confident,
+# specific-sounding reply (often with a fabricated ID) that was never
+# backed by any real database write. changed_resources/propose_called/
+# conversation.pending_action, all derived from actual tool-call results
+# rather than anything the model wrote, are the only reliable signal for
+# whether that happened - see _reply_claims_unbacked_write below, used from
+# generate() right before a reply is persisted/sent as the turn's "done"
+# event.
+#
+# Anchored on a completion verb ("created", "updated", ...) paired with an
+# explicit completion marker ("successfully", "has been", "marked as paid",
+# "is now in the system") rather than the verb alone, so a sentence that
+# merely mentions one of these words in passing (e.g. "you don't have
+# permission to create suppliers") doesn't match - these markers are
+# specific to a write having just happened, not to describing one in
+# passing. "has been"/"have been" is deliberately restricted to a narrower
+# verb subset than "successfully" gets - it's the marker a live gap was
+# found under ("Done! Category 'X' has been created with ID 46.", never
+# caught since it has neither "successfully" nor either idiom below), but
+# it also reads naturally in an ordinary retrospective statement ("this
+# category has been created for a while"), more so for "recorded",
+# "processed", and "returned" specifically (plausible wording for
+# summarizing check_sales/check_activity_log results) - so those three stay
+# off this narrower list to keep that false-positive risk down while still
+# closing the observed gap.
+_WRITE_COMPLETION_PATTERN = re.compile(
+    r"(?ix)"
+    r"successfully\s+(?:created|updated|deleted|removed|added|received|returned|recorded|processed|marked)"
+    r"|(?:created|updated|deleted|removed|added|received|returned|recorded|processed|marked)\s+successfully"
+    r"|(?:has|have)\s+been\s+(?:created|updated|deleted|removed|added|received|marked)"
+    r"|marked\s+(?:as\s+)?paid"
+    r"|is\s+now\s+in\s+the\s+system"
+)
+
+# A second, independent signal for the same "completion" category, less
+# tied to any specific adverb/idiom wording than the pattern above: a
+# completion verb with a specific record id named shortly afterward -
+# "created with ID 46", "updated (ID: 8)", "Done! ... created ... #46".
+# Citing the record's own new id right next to the verb is itself a fairly
+# reliable sign of "presenting this as a just-finished action" regardless
+# of which adverb, if any, surrounds it, since an ordinary retrospective
+# mention ("sale #42 was recorded last week") tends to lead with the id
+# rather than trail the verb with it. This is what the task asked for as a
+# more structural check - it should catch future rewordings of the same
+# "look, it's done, here's the new id" shape that this file's exact
+# marker list hasn't been written for yet, not just the one phrasing
+# already observed. Same three verbs excluded as above and for the same
+# reason.
+_WRITE_COMPLETION_ID_PATTERN = re.compile(
+    r"(?i)"
+    r"\b(?:created|updated|deleted|removed|added|received|marked|done)\b"
+    r"[^.!\n]{0,40}?"
+    r"(?:\bid\b\s*:?\s*#?\d+|#\d+\b)"
+)
+
+# Deliberately narrower than a bare "confirm" or "please confirm" - those
+# also show up in ordinary disambiguation questions ("please confirm which
+# product you mean") that have nothing to do with a write proposal, and
+# flagging those would replace a legitimate question with the fallback
+# message below.
+_WRITE_CONFIRM_REQUEST_PATTERN = re.compile(
+    r"(?ix)" r"ready\s+to\s+(?:create|update|edit|delete|remove)\s+this" r"|confirm\s+to\s+proceed"
+)
+
+FABRICATED_WRITE_REPLACEMENT = "I wasn't able to complete that action. Please try again."
+
+
+def _reply_claims_unbacked_write(reply_text, *, write_backed, confirm_backed):
+    """Check reply_text for language claiming a write outcome this turn's
+    actual tool-call results don't support. Returns (category, match_text)
+    if it does - category is "completion" (claims a write already
+    happened) or "confirm_request" (claims a proposal is ready to
+    confirm) - or (None, None) if the reply is clean.
+
+    `write_backed` is whether a write tool actually succeeded this turn
+    (changed_resources non-empty - see generate()). `confirm_backed` is
+    whether a propose tool actually left a real pending_action in place
+    this turn (the same condition generate() already uses to decide the
+    Confirm/Cancel quick-reply buttons).
+    """
+    if not write_backed:
+        match = _WRITE_COMPLETION_PATTERN.search(reply_text) or _WRITE_COMPLETION_ID_PATTERN.search(reply_text)
+        if match:
+            return "completion", match.group(0)
+    if not confirm_backed:
+        match = _WRITE_CONFIRM_REQUEST_PATTERN.search(reply_text)
+        if match:
+            return "confirm_request", match.group(0)
+    return None, None
+
+
+def _drain_converse_turn(messages, system, tool_config):
+    """Runs one Converse round trip to completion and returns
+    (output_message, stop_reason) - the same shape _line_buffered_deltas
+    eventually surfaces, but without streaming anything to a client
+    (used by the automatic trimmed retry below, which resolves entirely
+    server-side before any reply is shown - nothing about it should reach
+    the browser as live deltas, only as the turn's eventual single
+    "done" event, same as the fabricated attempt it's replacing already
+    worked - see the frontend's onDone reconciliation).
+    """
+    gen = consume_stream(converse_stream(messages, system=system, tool_config=tool_config))
+    while True:
+        try:
+            next(gen)
+        except StopIteration as stop:
+            return stop.value
+
+
+# Bounds the automatic trimmed retry's own tool loop (see
+# _attempt_trimmed_write_recovery) - deliberately smaller than
+# MAX_TOOL_ITERATIONS below: the retry already tells the model exactly
+# which tool to call and with what arguments, so it should resolve in one
+# tool-use iteration plus one final-text iteration, never the full
+# open-ended budget an ordinary turn gets.
+TRIMMED_RETRY_MAX_ITERATIONS = 2
+
+
+def _attempt_trimmed_write_recovery(conversation, pending_action_json, system, tool_config):
+    """Automatic recovery for a detected fabrication (see
+    _reply_claims_unbacked_write) - makes one further, self-contained
+    Bedrock exchange built ONLY from `pending_action_json`, never the
+    conversation's accumulated history. This is the same trimmed-context
+    approach an earlier experiment already confirmed recovers reliably
+    regardless of how long the real conversation has grown (a manual
+    in-place "try again" gets less reliable the longer the conversation
+    runs; a trimmed retry did not, across the trials that were run) -
+    this closes that finding into an automatic path instead of leaving
+    it as something the user has to do by hand.
+
+    `pending_action_json` must be the turn-start pending_action snapshot
+    (generate()'s pending_action_at_turn_start), not read fresh from
+    conversation.pending_action here - by the time a fabrication is
+    detected, the live column may already have been nulled by this same
+    turn's own "let a stale pending action expire" logic further up in
+    generate() (it cannot tell "the user didn't confirm" apart from "the
+    user did confirm and the model just failed to act on it" - both look
+    identical: no propose_called, no write_tool_called). The caller
+    (generate()) is responsible for restoring conversation.pending_action
+    to this same value before calling this, so the retry's own
+    execute_tool call is actually authorized to run.
+
+    Only meaningful when a real pending_action existed at the point of
+    failure - the model evidently failed to execute an already-confirmed
+    action, so this can hand it everything needed to just call the tool
+    directly. There is no equivalent shortcut when nothing was ever
+    proposed this turn (a bare retry with no history is meaningless, and
+    the pending_action_at_turn_start gate makes propose-then-execute in
+    one call architecturally impossible regardless of prompting) -
+    callers must not invoke this without first confirming a pending
+    action snapshot exists.
+
+    Returns a dict: {"reply_text", "changed_resources" (set),
+    "quick_replies", "recovered" (bool)}. `recovered` is decided purely
+    from changed_resources - the same server-side, tool-result-derived
+    ground truth every other safety check in this file already trusts -
+    never from the retry's own reply text, so a second fabricated reply
+    can never reach the user even if this retry also free-writes text
+    instead of actually calling the tool. reply_text/quick_replies are
+    only meaningful (and only ever used by the caller) when recovered is
+    True.
+    """
+    pending_action_at_turn_start = pending_action_json
+    try:
+        pending = json.loads(pending_action_at_turn_start) if pending_action_at_turn_start else None
+    except (TypeError, ValueError):
+        pending = None
+    tool_name = pending.get("tool") if pending else None
+
+    if not tool_name:
+        return {"reply_text": None, "changed_resources": set(), "quick_replies": None, "recovered": False}
+
+    tool_args = {k: v for k, v in pending.items() if k != "tool"}
+    instruction = (
+        "A write action was already proposed and confirmed by the user earlier in this "
+        f"conversation, but it was never actually completed. Call the {tool_name} tool right now "
+        f"with exactly these arguments: {json.dumps(tool_args)}. Do not ask the user anything "
+        "further, do not propose it again, and do not describe it as done until the tool result "
+        "actually confirms it."
+    )
+    retry_messages = [{"role": "user", "content": [{"text": instruction}]}]
+
+    changed_resources = set()
+    output_message = None
+    stop_reason = None
+
+    try:
+        for _ in range(TRIMMED_RETRY_MAX_ITERATIONS):
+            output_message, stop_reason = _drain_converse_turn(retry_messages, system, tool_config)
+            retry_messages.append(output_message)
+            if stop_reason != "tool_use":
+                break
+            tool_results = []
+            for block in output_message.get("content", []):
+                tool_use = block.get("toolUse")
+                if not tool_use:
+                    continue
+                called_tool_name = tool_use["name"]
+                result = execute_tool(
+                    called_tool_name,
+                    tool_use.get("input") or {},
+                    user=g.current_user,
+                    conversation=conversation,
+                    pending_action_at_turn_start=pending_action_at_turn_start,
+                )
+                if called_tool_name in WRITE_TOOL_NAMES and not result.get("error"):
+                    changed_resources.add(WRITE_TOOL_RESOURCE[called_tool_name])
+                tool_results.append(
+                    {
+                        "toolResult": {
+                            "toolUseId": tool_use["toolUseId"],
+                            "content": [{"json": result}],
+                            "status": "error" if result.get("error") else "success",
+                        }
+                    }
+                )
+            retry_messages.append({"role": "user", "content": tool_results})
+        else:
+            return {"reply_text": None, "changed_resources": changed_resources, "quick_replies": None, "recovered": False}
+    except BedrockError:
+        return {"reply_text": None, "changed_resources": changed_resources, "quick_replies": None, "recovered": False}
+
+    if not changed_resources:
+        return {"reply_text": None, "changed_resources": changed_resources, "quick_replies": None, "recovered": False}
+
+    raw_text = "".join(block["text"] for block in output_message.get("content", []) if "text" in block)
+    reply_text, model_quick_replies = _extract_quick_replies(raw_text)
+    reply_text = reply_text.strip() or "Done."
+
+    return {
+        "reply_text": reply_text,
+        "changed_resources": changed_resources,
+        "quick_replies": model_quick_replies,
+        "recovered": True,
+    }
+
 
 # Bounds the tool-use round trips for a single user message so a model stuck
 # repeatedly calling tools can't loop forever.
@@ -614,6 +927,14 @@ def send_message():
         # happened, not from model text.
         propose_called = False
         write_tool_called = False
+        # The most recent propose_* tool's own result this turn (not
+        # reset per-iteration, same as propose_called/write_tool_called
+        # above) - used below to deterministically derive quick_replies
+        # for the "asked and declined" optional-field question shape
+        # (see _deterministic_optional_field_quick_replies) from the
+        # tool's own missing_fields, instead of the model's own
+        # QUICK_REPLIES marker text.
+        last_propose_result = None
         # Which resource list(s) a successful write actually changed this
         # turn (e.g. {"customer"}) - sent to the client so it can silently
         # refresh any of its own list pages showing that resource, rather
@@ -678,6 +999,8 @@ def send_message():
                         conversation=conversation,
                         pending_action_at_turn_start=pending_action_at_turn_start,
                     )
+                    if tool_name in PROPOSE_TOOL_NAMES:
+                        last_propose_result = result
                     if tool_name in WRITE_TOOL_NAMES and not result.get("error"):
                         changed_resources.add(WRITE_TOOL_RESOURCE[tool_name])
                     tool_results.append(
@@ -704,14 +1027,36 @@ def send_message():
             yield _format_sse({"type": "error", "error": str(exc), "conversation_id": conversation_id})
             return
 
-        # held_tail is the message's final, not-newline-terminated line -
-        # by the system prompt's own instruction, that's exactly where a
-        # QUICK_REPLIES marker would be, so extraction only needs to run on
-        # this small tail rather than the whole message (and never touches
+        # held_tail is the message's final line, held back from streaming
+        # by _line_buffered_deltas because it was still a possible (or, if
+        # newline-terminated, a confirmed) match for "QUICK_REPLIES:" - by
+        # the system prompt's own instruction, that's exactly where the
+        # marker would be, so extraction only needs to run on this small
+        # tail rather than the whole message (and never touches
         # flushed_text, which the client already received).
         visible_tail, model_quick_replies = _extract_quick_replies(held_tail)
         if visible_tail:
             yield _format_sse({"type": "delta", "text": visible_tail})
+
+        # Deterministic, not model-trusted: if the most recent propose_*
+        # tool call this turn reported it's still missing a field with the
+        # well-known "asked and declined" shape (see
+        # _deterministic_optional_field_quick_replies), that decides the
+        # quick replies regardless of whether the model also remembered
+        # to write its own QUICK_REPLIES marker for it - same reliability
+        # argument as the Confirm/Cancel buttons just below, for the one
+        # other question shape common and structured enough to derive
+        # from tool state instead of trusting model text. Checked ahead of
+        # the Confirm/Cancel branch's own condition since the two are
+        # mutually exclusive in practice (a propose_* call this turn
+        # either completed - pending_action set - or reported
+        # missing_fields - it never does both), but ordered this way
+        # regardless to make that not matter.
+        deterministic_optional_quick_replies = None
+        if propose_called and not conversation.pending_action and last_propose_result:
+            deterministic_optional_quick_replies = _deterministic_optional_field_quick_replies(
+                last_propose_result.get("missing_fields")
+            )
 
         if propose_called and conversation.pending_action:
             # Deterministic, not model-trusted: a propose_* tool ran this
@@ -719,6 +1064,8 @@ def send_message():
             # user message must be a confirm/cancel decision - show those
             # buttons regardless of whatever text the model produced.
             quick_replies = ["Confirm", "Cancel"]
+        elif deterministic_optional_quick_replies:
+            quick_replies = deterministic_optional_quick_replies
         elif (
             not propose_called
             and not write_tool_called
@@ -736,6 +1083,77 @@ def send_message():
             quick_replies = model_quick_replies
 
         reply_text = (flushed_text + visible_tail).strip() or "I don't have a response for that."
+
+        # Deterministic safety net against the model claiming a write
+        # succeeded (or a proposal is ready to confirm) without actually
+        # having called the matching tool this turn - see
+        # _reply_claims_unbacked_write's docstring above. Runs after the
+        # full reply is generated and before it's persisted/sent, so a
+        # fabrication never reaches chat_messages or the "done" event's
+        # reply field - the frontend always reconciles the displayed
+        # message to that field once the stream ends (see ChatContext.jsx's
+        # onDone), regardless of what streamed live beforehand.
+        fabrication_category, fabrication_match = _reply_claims_unbacked_write(
+            reply_text,
+            write_backed=bool(changed_resources),
+            confirm_backed=bool(propose_called and conversation.pending_action),
+        )
+        if fabrication_category:
+            logger.warning(
+                "Fabricated write outcome blocked: conversation_id=%s category=%s matched=%r "
+                "propose_called=%s write_tool_called=%s changed_resources=%s reply_preview=%r",
+                conversation_id,
+                fabrication_category,
+                fabrication_match,
+                propose_called,
+                write_tool_called,
+                sorted(changed_resources),
+                reply_text[:300],
+            )
+
+            # One automatic, trimmed-context recovery attempt - see
+            # _attempt_trimmed_write_recovery's docstring for why this
+            # only ever applies (and only ever can succeed) when a real
+            # pending_action existed at the start of this turn. Decided
+            # from pending_action_at_turn_start, not the live
+            # conversation.pending_action - the "let a stale pending
+            # action expire" branch above may already have nulled the
+            # live column, since a fabricated turn looks identical to it
+            # (no propose_called, no write_tool_called either way) -
+            # restored just before the retry so execute_tool actually
+            # authorizes the write against it.
+            recovery = None
+            if pending_action_at_turn_start:
+                conversation.pending_action = pending_action_at_turn_start
+                recovery = _attempt_trimmed_write_recovery(
+                    conversation, pending_action_at_turn_start, system, tool_config
+                )
+                if not recovery["recovered"]:
+                    # Both the original attempt and the one retry failed
+                    # to act on it - let it expire rather than leaving a
+                    # twice-failed proposal valid indefinitely for some
+                    # later, unrelated "yes".
+                    conversation.pending_action = None
+
+            if recovery and recovery["recovered"]:
+                logger.warning(
+                    "Automatic trimmed retry recovered a fabricated write: conversation_id=%s "
+                    "changed_resources=%s",
+                    conversation_id,
+                    sorted(recovery["changed_resources"]),
+                )
+                reply_text = recovery["reply_text"]
+                changed_resources |= recovery["changed_resources"]
+                quick_replies = recovery["quick_replies"]
+            else:
+                logger.warning(
+                    "Automatic trimmed retry did not recover the fabricated write: "
+                    "conversation_id=%s attempted=%s",
+                    conversation_id,
+                    recovery is not None,
+                )
+                reply_text = FABRICATED_WRITE_REPLACEMENT
+                quick_replies = None
 
         # Only the final reply text is persisted - intermediate tool-use/
         # tool-result blocks are transient plumbing for this one exchange,

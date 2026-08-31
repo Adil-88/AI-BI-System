@@ -1103,7 +1103,11 @@ function SaleDetailModal({ sale, products, canMutate, canMarkPaid, onClose, onUp
             </div>
             <div className="flex items-center gap-2.5">
               <h2 className="text-lg font-semibold text-slate-900">Sale #{sale.id}</h2>
-              <PaymentStatusPill status={sale.payment_status} />
+              {isSaleFullyReturned(sale) ? (
+                <FullyReturnedBadge />
+              ) : (
+                <PaymentStatusPill status={sale.payment_status} />
+              )}
             </div>
           </div>
           <button
@@ -1727,8 +1731,11 @@ export default function Sales() {
                       </td>
                       <td className="px-4 py-3.5">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <PaymentStatusPill status={sale.payment_status} />
-                          {isSaleFullyReturned(sale) && <FullyReturnedBadge />}
+                          {isSaleFullyReturned(sale) ? (
+                            <FullyReturnedBadge />
+                          ) : (
+                            <PaymentStatusPill status={sale.payment_status} />
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-3.5 text-slate-600">

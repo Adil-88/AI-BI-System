@@ -11,6 +11,10 @@ __pycache__/
 backend/__pycache__/
 backend/**/__pycache__/
 *.pyc
+backend/.pytest_cache/
+
+# Build artifacts
+*.zip
 
 # Env files
 .env

@@ -352,14 +352,9 @@ export default function Dashboard() {
   const showSalesTrend = true
   const showTopProducts = role !== 'financial_analyst'
   const showRecentActivity = role !== 'inventory_manager'
-  // Same gate as showRecentActivity/showOutstandingUnpaid, deliberately -
-  // this card sits directly beside Recent Activity, so the two always
-  // appear (or don't) together rather than one leaving an orphaned single
-  // column in the grid below.
+
   const showUpcomingDue = role !== 'inventory_manager'
-  // Mirrors GET /api/reports/payable's own role gate (PO_VIEW_ROLES) -
-  // sales_manager is the one role with zero purchase-order access
-  // anywhere in the app, everyone else can see this.
+
   const showPayablesDue = role !== 'sales_manager'
 
   const visibleStatCount = [
@@ -369,13 +364,7 @@ export default function Dashboard() {
     showLowStock,
     showOutstandingUnpaid,
   ].filter(Boolean).length
-  // Reflows the stat-card row to however many columns the visible cards
-  // actually fill, instead of leaving empty grid tracks (e.g. a lone card
-  // stretched across a 4-column row for inventory_manager). Stays at 4
-  // across through lg (a normal laptop width) even at the new 5-card max
-  // for business_owner, only going full 5-across at 2xl where there's
-  // actually room per tile - same easing Reports.jsx's own 5-tile Profit
-  // Snapshot row uses.
+
   const statGridClass =
     visibleStatCount >= 5
       ? 'sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-5'

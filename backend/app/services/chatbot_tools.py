@@ -2605,6 +2605,122 @@ def _pending_action_key(tool_name, **params):
     return json.dumps({"tool": tool_name, **params}, sort_keys=True)
 
 
+# --- Duplicate-write safety net --------------------------------------------
+#
+# Two independent layers guard against a write happening more than once for
+# what the user experiences as a single request:
+#
+# Layer 1 (_pending_action_still_live): every write handler below checks
+# pending_action_at_turn_start - a snapshot frozen once before this turn's
+# tool-iteration loop even starts (see routes/chatbot.py's generate()) - to
+# confirm a propose_* tool actually set up this exact action in an earlier
+# turn. That snapshot alone never changes for the rest of this turn, even
+# though the handler nulls out the *live* conversation.pending_action the
+# first time it runs. So if the same write tool gets called more than once
+# within one turn (a duplicated tool-use block, model confusion, anything),
+# every call still passes that check and would otherwise repeat the write.
+# _pending_action_still_live closes that gap by also requiring the live
+# value to still match at the moment of execution - true only for the
+# first call this turn, since any earlier call already cleared it.
+#
+# Layer 2 (_recent_duplicate_create / _recent_duplicate_sale): even with
+# Layer 1 in place, a turn that fails outright (hits MAX_TOOL_ITERATIONS or
+# a BedrockError) never gets a chat_messages row persisted for it (see
+# routes/chatbot.py), so the model has no memory of what it already did if
+# the user then says "try again" - it can legitimately re-propose and
+# re-confirm a write that already succeeded moments ago. These two
+# functions catch that by checking whether an identical create was already
+# recorded in roughly the last minute, independent of anything turn-scoped.
+
+
+def _pending_action_still_live(conversation, pending_action_at_turn_start):
+    """True only for the first write-tool call this turn that's authorized
+    by pending_action_at_turn_start - see the module note above. Every
+    write handler must check this immediately after confirming
+    pending_action_at_turn_start itself represents a valid, matching
+    proposal, and before doing anything else.
+    """
+    return pending_action_at_turn_start is not None and conversation.pending_action == pending_action_at_turn_start
+
+
+def _already_consumed_this_turn_error():
+    return {
+        "error": (
+            "This exact action already completed earlier in this same turn - no further "
+            "action was taken. Do not describe anything else as created, updated, deleted, "
+            "marked paid, or received; the earlier result already covers it."
+        )
+    }
+
+
+# How far back Layer 2 looks for a matching prior create - long enough to
+# cover a realistic "try again" a few seconds or tens of seconds after a
+# failed-looking turn, short enough that a genuinely separate, later
+# request for the same name is never mistaken for a retry.
+DUPLICATE_CREATE_WINDOW_SECONDS = 60
+
+
+def _recent_duplicate_create(user_id, action, details):
+    """True if log_activity already recorded this exact create (same
+    action + same details text, e.g. "Created supplier 'Acme Corp'") for
+    this same user within DUPLICATE_CREATE_WINDOW_SECONDS.
+
+    Matches on the exact details string log_activity already records for
+    that action (built the same way create_X_core builds it), rather than
+    re-deriving identity from raw field values - this stays byte-for-byte
+    in sync with what actually got written, with no separate parsing
+    logic to drift out of sync.
+
+    Scoped to the same user rather than the same conversation -
+    activity_log has no conversation reference, and adding one is out of
+    scope for this fix - which is a safe, slightly broader proxy: a
+    genuine same-conversation retry is always made by the same user.
+    """
+    cutoff = datetime.utcnow() - timedelta(seconds=DUPLICATE_CREATE_WINDOW_SECONDS)
+    return (
+        ActivityLog.query.filter_by(user_id=user_id, action=action, details=details)
+        .filter(ActivityLog.timestamp >= cutoff)
+        .order_by(ActivityLog.id.desc())
+        .first()
+        is not None
+    )
+
+
+def _duplicate_create_error(entity_label):
+    return {
+        "error": (
+            f"An identical {entity_label} was just created moments ago - this looks like a "
+            "duplicate retry, so nothing new was created. Tell the user it already exists "
+            "rather than reporting a new one; if a genuinely separate record with the exact "
+            "same details is intended, that needs the user's explicit confirmation first."
+        )
+    }
+
+
+def _recent_duplicate_sale(context):
+    """Sale-specific counterpart to _recent_duplicate_create - a sale's own
+    activity_log details string embeds its id (see create_sale_core in
+    routes/sales.py), which doesn't exist yet at check time, so this
+    matches directly against the Sale table's own sale_date instead of
+    activity_log. context is validate_and_build_sale's return value - see
+    _create_sale below.
+    """
+    cutoff = datetime.utcnow() - timedelta(seconds=DUPLICATE_CREATE_WINDOW_SECONDS)
+    return (
+        Sale.query.filter_by(
+            user_id=context["user"].id,
+            customer_id=context["customer"].id if context["customer"] else None,
+            total_amount=context["total_amount"],
+            payment_status=context["payment_status"],
+            channel=context["channel"],
+        )
+        .filter(Sale.sale_date >= cutoff)
+        .order_by(Sale.id.desc())
+        .first()
+        is not None
+    )
+
+
 def _propose_mark_sale_paid(tool_input, user, conversation, pending_action_at_turn_start):
     # Gated identically to the REST route this eventually calls
     # (PUT /api/sales/<id>/mark-paid uses MARK_PAID_ROLES, a superset of
@@ -2725,6 +2841,9 @@ def _mark_sale_as_paid(tool_input, user, conversation, pending_action_at_turn_st
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     sale = Sale.query.get(sale_id)
     if not sale:
         conversation.pending_action = None
@@ -2824,6 +2943,9 @@ def _add_expense(tool_input, user, conversation, pending_action_at_turn_start):
                 "after they explicitly confirm in a later message."
             )
         }
+
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
 
     data = {k: pending[k] for k in ("description", "category", "amount", "expense_date")}
     conversation.pending_action = None
@@ -2962,6 +3084,9 @@ def _receive_purchase_order(tool_input, user, conversation, pending_action_at_tu
                 "in a later message."
             )
         }
+
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
 
     po = PurchaseOrder.query.get(po_id)
     if not po:
@@ -3109,6 +3234,9 @@ def _mark_po_paid(tool_input, user, conversation, pending_action_at_turn_start):
                 "only call mark_po_paid after they explicitly confirm in a later message."
             )
         }
+
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
 
     po = PurchaseOrder.query.get(po_id)
     if not po:
@@ -3640,6 +3768,9 @@ def _create_sale(tool_input, user, conversation, pending_action_at_turn_start):
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     # Re-validated fresh, not reused from the proposal - stock or prices
     # may have changed since propose_create_sale ran (e.g. someone else
     # recording a sale in between could make a line item that was
@@ -3649,6 +3780,12 @@ def _create_sale(tool_input, user, conversation, pending_action_at_turn_start):
         conversation.pending_action = None
         db.session.commit()
         return {"error": f"This sale can no longer be created as proposed: {error}"}
+
+    if _recent_duplicate_sale(context):
+        conversation.pending_action = None
+        conversation.pending_sale_draft = None
+        db.session.commit()
+        return _duplicate_create_error("sale (same customer, total, payment status, and channel)")
 
     conversation.pending_action = None
     # The gathering flow this draft belonged to is now finished - clear it
@@ -3894,6 +4031,9 @@ def _return_sale_item(tool_input, user, conversation, pending_action_at_turn_sta
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     pending_data = pending["data"]
     sale_item = SaleItem.query.get(pending_data["sale_item_id"])
     if not sale_item:
@@ -4001,8 +4141,16 @@ def _create_category(tool_input, user, conversation, pending_action_at_turn_star
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     data = {k: v for k, v in pending.items() if k != "tool"}
     conversation.pending_action = None
+
+    if _recent_duplicate_create(user["id"], "category.created", f"Created category '{data['name']}'"):
+        db.session.commit()
+        return _duplicate_create_error(f"category ('{data['name']}')")
+
     category, error = create_category_core(data, user["id"], source=ActivitySource.ai)
     if error:
         # Shouldn't normally happen since propose already validated this
@@ -4079,6 +4227,9 @@ def _edit_category(tool_input, user, conversation, pending_action_at_turn_start)
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     category = Category.query.get(pending["category_id"])
     conversation.pending_action = None
     if not category:
@@ -4138,6 +4289,9 @@ def _delete_category(tool_input, user, conversation, pending_action_at_turn_star
                 "call delete_category after they explicitly confirm in a later message."
             )
         }
+
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
 
     category = Category.query.get(pending["category_id"])
     conversation.pending_action = None
@@ -4230,8 +4384,16 @@ def _create_supplier(tool_input, user, conversation, pending_action_at_turn_star
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     data = {k: v for k, v in pending.items() if k != "tool"}
     conversation.pending_action = None
+
+    if _recent_duplicate_create(user["id"], "supplier.created", f"Created supplier '{data['name']}'"):
+        db.session.commit()
+        return _duplicate_create_error(f"supplier ('{data['name']}')")
+
     supplier, error = create_supplier_core(data, user["id"], source=ActivitySource.ai)
     if error:
         db.session.commit()
@@ -4308,6 +4470,9 @@ def _edit_supplier(tool_input, user, conversation, pending_action_at_turn_start)
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     supplier = Supplier.query.get(pending["supplier_id"])
     conversation.pending_action = None
     if not supplier:
@@ -4367,6 +4532,9 @@ def _delete_supplier(tool_input, user, conversation, pending_action_at_turn_star
                 "call delete_supplier after they explicitly confirm in a later message."
             )
         }
+
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
 
     supplier = Supplier.query.get(pending["supplier_id"])
     conversation.pending_action = None
@@ -4465,8 +4633,16 @@ def _create_customer(tool_input, user, conversation, pending_action_at_turn_star
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     data = {k: v for k, v in pending.items() if k != "tool"}
     conversation.pending_action = None
+
+    if _recent_duplicate_create(user["id"], "customer.created", f"Created customer '{data['name']}'"):
+        db.session.commit()
+        return _duplicate_create_error(f"customer ('{data['name']}')")
+
     customer, error = create_customer_core(data, user["id"], source=ActivitySource.ai)
     if error:
         db.session.commit()
@@ -4543,6 +4719,9 @@ def _edit_customer(tool_input, user, conversation, pending_action_at_turn_start)
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     customer = Customer.query.get(pending["customer_id"])
     conversation.pending_action = None
     if not customer:
@@ -4602,6 +4781,9 @@ def _delete_customer(tool_input, user, conversation, pending_action_at_turn_star
                 "call delete_customer after they explicitly confirm in a later message."
             )
         }
+
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
 
     customer = Customer.query.get(pending["customer_id"])
     conversation.pending_action = None
@@ -4768,9 +4950,17 @@ def _create_product(tool_input, user, conversation, pending_action_at_turn_start
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     supplier_link = pending.pop("supplier_link", None)
     data = {k: v for k, v in pending.items() if k != "tool"}
     conversation.pending_action = None
+
+    if _recent_duplicate_create(user["id"], "product.created", f"Created product '{data['name']}'"):
+        db.session.commit()
+        return _duplicate_create_error(f"product ('{data['name']}')")
+
     product, error = create_product_core(data, user["id"], source=ActivitySource.ai)
     if error:
         # Shouldn't normally happen since propose already validated this
@@ -4952,6 +5142,9 @@ def _edit_product(tool_input, user, conversation, pending_action_at_turn_start):
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     product = Product.query.get(pending["product_id"])
     conversation.pending_action = None
     if not product:
@@ -5036,6 +5229,9 @@ def _delete_product(tool_input, user, conversation, pending_action_at_turn_start
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     product = Product.query.get(pending["product_id"])
     conversation.pending_action = None
     if not product:
@@ -5119,8 +5315,16 @@ def _create_service(tool_input, user, conversation, pending_action_at_turn_start
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     data = {k: v for k, v in pending.items() if k != "tool"}
     conversation.pending_action = None
+
+    if _recent_duplicate_create(user["id"], "service.created", f"Created service '{data['name']}'"):
+        db.session.commit()
+        return _duplicate_create_error(f"service ('{data['name']}')")
+
     service, error = create_service_core(data, user["id"], source=ActivitySource.ai)
     if error:
         db.session.commit()
@@ -5199,6 +5403,9 @@ def _edit_service(tool_input, user, conversation, pending_action_at_turn_start):
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     service = Service.query.get(pending["service_id"])
     conversation.pending_action = None
     if not service:
@@ -5255,6 +5462,9 @@ def _delete_service(tool_input, user, conversation, pending_action_at_turn_start
                 "delete_service after they explicitly confirm in a later message."
             )
         }
+
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
 
     service = Service.query.get(pending["service_id"])
     conversation.pending_action = None
@@ -5343,6 +5553,9 @@ def _add_price_tier(tool_input, user, conversation, pending_action_at_turn_start
                 "add_price_tier after they explicitly confirm in a later message."
             )
         }
+
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
 
     product = Product.query.get(pending["product_id"])
     conversation.pending_action = None
@@ -5646,6 +5859,9 @@ def _create_purchase_order(tool_input, user, conversation, pending_action_at_tur
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
     # Re-validated fresh, not reused from the proposal - a product's
     # supplier cost-link could have changed (or been removed) since
     # propose_create_purchase_order ran, same reasoning create_sale
@@ -5821,6 +6037,14 @@ def _create_user(tool_input, user, conversation, pending_action_at_turn_start):
             )
         }
 
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
+
+    # No Layer-2 recent-duplicate check needed here, unlike the other
+    # create_X handlers - register_user_core already refuses a second
+    # create with the same email outright (User.email is also unique at
+    # the DB level), so a same-email retry is already naturally rejected
+    # without needing a time-window check.
     data = {k: v for k, v in pending.items() if k != "tool"}
     conversation.pending_action = None
     new_user, error = register_user_core(data, user["id"], source=ActivitySource.ai)
@@ -5922,6 +6146,9 @@ def _edit_user(tool_input, user, conversation, pending_action_at_turn_start):
                 "explicitly confirm in a later message."
             )
         }
+
+    if not _pending_action_still_live(conversation, pending_action_at_turn_start):
+        return _already_consumed_this_turn_error()
 
     target = User.query.get(pending["user_id"])
     conversation.pending_action = None

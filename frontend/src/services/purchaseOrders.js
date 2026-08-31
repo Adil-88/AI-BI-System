@@ -3,8 +3,6 @@ import api from '../api/client'
 export const listPurchaseOrders = (params) =>
   api.get('/purchase-orders', { params }).then((res) => res.data)
 
-export const getPurchaseOrder = (id) => api.get(`/purchase-orders/${id}`).then((res) => res.data)
-
 export const createPurchaseOrder = (payload) =>
   api.post('/purchase-orders', payload).then((res) => res.data)
 

@@ -11,6 +11,4 @@ export const markSalePaid = (id, payload) => api.put(`/sales/${id}/mark-paid`, p
 export const createSaleReturn = (saleId, payload) =>
   api.post(`/sales/${saleId}/returns`, payload).then((res) => res.data)
 
-export const listSaleReturns = (saleId) => api.get(`/sales/${saleId}/returns`).then((res) => res.data)
-
 export const listAllReturns = (params) => api.get('/sales/returns', { params }).then((res) => res.data)
