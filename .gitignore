@@ -29,3 +29,14 @@ backend/.env
 # .NET build output (if applicable)
 bin/
 obj/
+
+# Additional environment files
+.env.*
+!.env.example
+
+# IDE settings
+.vscode/
+.idea/
+
+# Windows files
+Thumbs.db
