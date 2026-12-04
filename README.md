@@ -270,3 +270,41 @@ Login credentials are not published in this repository.
 
 Developed as part of the Bachelor of Science (Honours) in Information Technology programme, specialising in Business Information Systems.
 
+
+
+
+
+
+
+\## Screenshots
+
+
+
+\### Business Dashboard
+
+!\[Pulse Dashboard](screenshots/dashboard.png)
+
+
+
+\### Inventory Management
+
+!\[Inventory Management](screenshots/Inventory.png)
+
+
+
+\### AI Business Assistant
+
+!\[AI Business Summary](screenshots/ai-business-summary.png)
+
+
+
+\### AI-Powered Operations
+
+!\[AI Sales Workflow](screenshots/ai-sales-workflow.png)
+
+
+
+\### AWS Cloud Architecture
+
+!\[AWS Architecture](screenshots/aws-architecture.png)
+
